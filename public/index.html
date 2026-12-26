@@ -596,28 +596,37 @@
 
       <div class="ai-info-box">
         <strong>Recommended (Production — All Users Automatic):</strong>
-        <p>Connect this repo to Netlify and set <code>GEMINI_API_KEY</code> (free at <em>aistudio.google.com</em>), <code>GROQ_API_KEY</code> (free at <em>console.groq.com</em>), or <code>OPENAI_API_KEY</code> in <strong>Netlify → Environment Variables</strong>. Your key stays 100% hidden on the server.</p>
+        <p>In <strong>Netlify → Manage → Keys and secrets</strong>, import <code>OPENROUTER_API_KEY=sk-or-v1-...</code> (uses free <code>nvidia/nemotron-3.5-super-vl:free</code> by default with auto-fallback to <code>openrouter/free</code>). Also supports <code>GEMINI_API_KEY</code>, <code>GROQ_API_KEY</code>, or <code>OPENAI_API_KEY</code>.</p>
       </div>
 
-      <div class="auth-divider"><span>OR test instantly with a browser key (stored only in your browser)</span></div>
+      <div class="auth-divider"><span>Model Selection &amp; Optional Browser Key</span></div>
 
       <form id="byokForm">
         <label class="field" style="margin-bottom:10px;">
           <span>Provider</span>
           <select id="byokProvider">
-            <option value="gemini">Google Gemini (Free API Key at aistudio.google.com)</option>
-            <option value="groq">Groq — Llama 3.3 70B (Free API Key at console.groq.com)</option>
+            <option value="openrouter">OpenRouter (Free &amp; Multi-Model — Recommended)</option>
+            <option value="gemini">Google Gemini (aistudio.google.com)</option>
+            <option value="groq">Groq — Llama 3.3 70B</option>
             <option value="openai">OpenAI — GPT-4o-mini</option>
-            <option value="openrouter">OpenRouter</option>
+          </select>
+        </label>
+        <label class="field" style="margin-bottom:10px;">
+          <span>OpenRouter Model (applies to Server &amp; Browser OpenRouter)</span>
+          <select id="byokModel">
+            <option value="nvidia/nemotron-3.5-super-vl:free">nvidia/nemotron-3.5-super-vl:free (NVIDIA Nemotron 3.5 Super VL — Free Default)</option>
+            <option value="openrouter/free">openrouter/free (Auto Best Free Model Router)</option>
+            <option value="meta-llama/llama-3.3-70b-instruct:free">meta-llama/llama-3.3-70b-instruct:free (Llama 3.3 70B Free)</option>
+            <option value="qwen/qwen3-coder:free">qwen/qwen3-coder:free (Qwen3 Coder Free)</option>
           </select>
         </label>
         <label class="field" style="margin-bottom:12px;">
-          <span>API Key (optional personal override)</span>
-          <input id="byokKey" type="password" placeholder="AQ.... or gsk_... or sk-..." />
+          <span>Personal API Key (leave blank when using Netlify Server Key)</span>
+          <input id="byokKey" type="password" placeholder="sk-or-v1-... or AQ.... or gsk_..." />
         </label>
         <div class="grid-2">
-          <button class="btn btn-cta-sm" type="submit">Save Browser Key</button>
-          <button id="btnClearByok" class="btn btn-ghost" type="button">Clear Key</button>
+          <button class="btn btn-cta-sm" type="submit">Save Model / Key</button>
+          <button id="btnClearByok" class="btn btn-ghost" type="button">Reset</button>
         </div>
       </form>
     </div>

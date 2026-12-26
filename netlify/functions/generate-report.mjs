@@ -14,7 +14,19 @@ function jsonRes(statusCode, payload) {
   return { statusCode, headers: CORS_HEADERS, body: JSON.stringify(payload) };
 }
 
-function detectProvider() {
+function detectProvider(preferredModel = '') {
+  if (process.env.OPENROUTER_API_KEY) {
+    const cleanPref = typeof preferredModel === 'string' && /^[a-z0-9._:/-]{3,90}$/i.test(preferredModel.trim())
+      ? preferredModel.trim()
+      : '';
+    const defaultOrModel = (process.env.OPENROUTER_MODEL || process.env.AI_MODEL || 'nvidia/nemotron-3.5-super-vl:free').trim();
+    const chosen = cleanPref && cleanPref !== 'google/gemini-2.0-flash-001' ? cleanPref : defaultOrModel;
+    return {
+      provider: 'openrouter',
+      apiKey: process.env.OPENROUTER_API_KEY.trim(),
+      model: chosen === 'google/gemini-2.0-flash-001' ? 'nvidia/nemotron-3.5-super-vl:free' : chosen
+    };
+  }
   if (process.env.GEMINI_API_KEY) {
     return { provider: 'gemini', apiKey: process.env.GEMINI_API_KEY.trim(), model: (process.env.AI_MODEL || 'gemini-2.5-flash').trim() };
   }
@@ -23,9 +35,6 @@ function detectProvider() {
   }
   if (process.env.OPENAI_API_KEY) {
     return { provider: 'openai', apiKey: process.env.OPENAI_API_KEY.trim(), model: (process.env.AI_MODEL || 'gpt-4o-mini').trim() };
-  }
-  if (process.env.OPENROUTER_API_KEY) {
-    return { provider: 'openrouter', apiKey: process.env.OPENROUTER_API_KEY.trim(), model: (process.env.AI_MODEL || 'google/gemini-2.0-flash-001').trim() };
   }
   return null;
 }
@@ -164,7 +173,9 @@ function buildUserPrompt(cfg) {
 }
 
 function extractJsonObject(rawText) {
-  const cleaned = String(rawText || '').trim();
+  const cleaned = String(rawText || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .trim();
   try { return JSON.parse(cleaned); } catch {
     const fenced = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (fenced) return JSON.parse(fenced[1].trim());
@@ -195,19 +206,59 @@ async function callProvider(prov, systemPrompt, userPrompt) {
     return extractJsonObject(data.candidates?.[0]?.content?.parts?.[0]?.text || '');
   }
 
+  if (prov.provider === 'openrouter') {
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${prov.apiKey}`,
+      'HTTP-Referer': 'https://htm-report-killer.netlify.app',
+      'X-Title': 'HTM REPORT KILLER'
+    };
+    const modelsToTry = [prov.model];
+    if (prov.model !== 'openrouter/free') modelsToTry.push('openrouter/free');
+
+    let lastErr = 'OpenRouter request failed';
+    for (const modelId of modelsToTry) {
+      const payload = {
+        model: modelId,
+        temperature: 0.45,
+        max_tokens: 8192,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ]
+      };
+      if (!modelId.includes(':free') && modelId !== 'openrouter/free') {
+        payload.response_format = { type: 'json_object' };
+      }
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.choices?.[0]?.message?.content) {
+        try {
+          return {
+            report: extractJsonObject(data.choices[0].message.content),
+            usedModel: data.model || modelId
+          };
+        } catch (parseErr) {
+          lastErr = `Model ${modelId} returned non-JSON output (${parseErr.message})`;
+          continue;
+        }
+      }
+      lastErr = data.error?.message || `OpenRouter HTTP ${res.status} (${modelId})`;
+    }
+    throw new Error(lastErr);
+  }
+
   const endpointMap = {
     groq: 'https://api.groq.com/openai/v1/chat/completions',
-    openai: 'https://api.openai.com/v1/chat/completions',
-    openrouter: 'https://openrouter.ai/api/v1/chat/completions'
+    openai: 'https://api.openai.com/openai/v1/chat/completions'
   };
-  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${prov.apiKey}` };
-  if (prov.provider === 'openrouter') {
-    headers['HTTP-Referer'] = 'https://htm-report-killer.netlify.app';
-    headers['X-Title'] = 'HTM REPORT KILLER';
-  }
   const res = await fetch(endpointMap[prov.provider], {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${prov.apiKey}` },
     body: JSON.stringify({
       model: prov.model,
       temperature: 0.45,
@@ -221,14 +272,14 @@ async function callProvider(prov, systemPrompt, userPrompt) {
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error?.message || `${prov.provider} HTTP ${res.status}`);
-  return extractJsonObject(data.choices?.[0]?.message?.content || '');
+  return { report: extractJsonObject(data.choices?.[0]?.message?.content || ''), usedModel: prov.model };
 }
 
 export async function handler(event) {
   if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers: CORS_HEADERS, body: '' };
 
-  const prov = detectProvider();
   if (event.httpMethod === 'GET') {
+    const prov = detectProvider();
     return jsonRes(200, { ok: true, configured: Boolean(prov), provider: prov?.provider || null, model: prov?.model || null });
   }
   if (event.httpMethod !== 'POST') return jsonRes(405, { error: 'Method not allowed' });
@@ -236,16 +287,19 @@ export async function handler(event) {
   const auth = await verifySupabaseJwt(event.headers?.authorization || event.headers?.Authorization);
   if (!auth.ok) return jsonRes(401, { error: auth.error });
 
-  if (!prov) {
-    return jsonRes(503, { error: 'AI API key not configured on Netlify yet.', code: 'NO_SERVER_AI_KEY' });
-  }
-
   let body;
   try { body = JSON.parse(event.body || '{}'); } catch { return jsonRes(400, { error: 'Invalid JSON body.' }); }
 
+  const prov = detectProvider(body.preferredModel || '');
+  if (!prov) {
+    return jsonRes(503, { error: 'AI API key not configured on Netlify yet. Add OPENROUTER_API_KEY in Netlify Keys & Secrets.', code: 'NO_SERVER_AI_KEY' });
+  }
+
   try {
-    const report = await callProvider(prov, buildSystemPrompt(body), buildUserPrompt(body));
-    return jsonRes(200, { ok: true, provider: prov.provider, model: prov.model, report });
+    const result = await callProvider(prov, buildSystemPrompt(body), buildUserPrompt(body));
+    const report = result.report || result;
+    const usedModel = result.usedModel || prov.model;
+    return jsonRes(200, { ok: true, provider: prov.provider, model: usedModel, report });
   } catch (err) {
     return jsonRes(502, { error: `AI Generation failed (${prov.provider}): ${err.message}` });
   }

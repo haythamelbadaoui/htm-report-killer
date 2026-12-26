@@ -230,7 +230,7 @@ function validateEmailStrict(raw) {
 function loadByok() { try { return JSON.parse(localStorage.getItem(BYOK_KEY) || 'null'); } catch { return null; } }
 function saveByok(obj) {
   try {
-    if (obj && obj.apiKey) localStorage.setItem(BYOK_KEY, JSON.stringify(obj));
+    if (obj && (obj.apiKey || obj.model)) localStorage.setItem(BYOK_KEY, JSON.stringify(obj));
     else localStorage.removeItem(BYOK_KEY);
   } catch { /* ignore */ }
 }
@@ -667,7 +667,9 @@ finally:
 // AI REPORT ENGINE (NETLIFY FUNCTION -> BYOK -> FULL 15+ PAGE BUILT-IN ENGINE)
 // ============================================================================
 function extractJsonLoose(raw) {
-  const txt = String(raw || '').trim();
+  const txt = String(raw || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .trim();
   try { return JSON.parse(txt); } catch {
     const m = txt.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (m) return JSON.parse(m[1].trim());
@@ -699,10 +701,49 @@ async function callDirectByok(byok, cfg) {
     return extractJsonLoose(d.candidates?.[0]?.content?.parts?.[0]?.text);
   }
 
+  if (byok.provider === 'openrouter') {
+    const rawModel = byok.model || 'nvidia/nemotron-3.5-super-vl:free';
+    const selectedModel = rawModel === 'google/gemini-2.0-flash-001' ? 'nvidia/nemotron-3.5-super-vl:free' : rawModel;
+    const modelsToTry = [selectedModel];
+    if (selectedModel !== 'openrouter/free') modelsToTry.push('openrouter/free');
+    let lastErr = 'OpenRouter request failed';
+    for (const modelId of modelsToTry) {
+      const payload = {
+        model: modelId,
+        temperature: 0.45,
+        max_tokens: 8192,
+        messages: [{ role: 'system', content: sys }, { role: 'user', content: usr }]
+      };
+      if (!modelId.includes(':free') && modelId !== 'openrouter/free') {
+        payload.response_format = { type: 'json_object' };
+      }
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${byok.apiKey}`,
+          'HTTP-Referer': window.location.origin,
+          'X-Title': 'HTM REPORT KILLER'
+        },
+        body: JSON.stringify(payload)
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok && d.choices?.[0]?.message?.content) {
+        try {
+          return extractJsonLoose(d.choices[0].message.content);
+        } catch (parseErr) {
+          lastErr = `Model ${modelId} returned non-JSON output (${parseErr.message})`;
+          continue;
+        }
+      }
+      lastErr = d.error?.message || `OpenRouter HTTP ${res.status} (${modelId})`;
+    }
+    throw new Error(lastErr);
+  }
+
   const urls = {
     groq: ['https://api.groq.com/openai/v1/chat/completions', 'llama-3.3-70b-versatile'],
-    openai: ['https://api.openai.com/openai/v1/chat/completions', 'gpt-4o-mini'],
-    openrouter: ['https://openrouter.ai/api/v1/chat/completions', 'google/gemini-2.0-flash-001']
+    openai: ['https://api.openai.com/openai/v1/chat/completions', 'gpt-4o-mini']
   };
   const [url, model] = urls[byok.provider] || urls.openai;
   const res = await fetch(url, {
@@ -1299,21 +1340,21 @@ if __name__ == "__main__":
 }
 
 async function generateReportViaEngine(cfg) {
+  const saved = loadByok();
   if (serverAiStatus.configured && currentUser?.accessToken) {
     const res = await fetch('/.netlify/functions/generate-report', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentUser.accessToken}` },
-      body: JSON.stringify(cfg)
+      body: JSON.stringify({ ...cfg, preferredModel: saved?.model || '' })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `Server AI HTTP ${res.status}`);
     return { ...data.report, _engineUsed: `Netlify AI (${data.provider} · ${data.model})` };
   }
 
-  const byok = loadByok();
-  if (byok && byok.apiKey) {
-    const rep = await callDirectByok(byok, cfg);
-    return { ...rep, _engineUsed: `Browser AI (${byok.provider.toUpperCase()})` };
+  if (saved && saved.apiKey) {
+    const rep = await callDirectByok(saved, cfg);
+    return { ...rep, _engineUsed: `Browser AI (${saved.provider.toUpperCase()}${saved.model ? ' · ' + saved.model : ''})` };
   }
 
   return buildDeepUniversityFallback(cfg);
@@ -1878,7 +1919,12 @@ function bindEvents() {
   // AI Settings Modal
   const openAiModal = () => {
     const saved = loadByok();
-    if (saved) { $('byokProvider').value = saved.provider || 'gemini'; $('byokKey').value = saved.apiKey || ''; }
+    if (saved) {
+      $('byokProvider').value = saved.provider || 'openrouter';
+      const safeModel = saved.model && saved.model !== 'google/gemini-2.0-flash-001' ? saved.model : 'nvidia/nemotron-3.5-super-vl:free';
+      if ($('byokModel')) $('byokModel').value = safeModel;
+      $('byokKey').value = saved.apiKey || '';
+    }
     renderAiStatusBadge();
     $('aiModal').classList.remove('hidden');
   };
@@ -1889,14 +1935,15 @@ function bindEvents() {
   $('byokForm').addEventListener('submit', (e) => {
     e.preventDefault();
     const provider = $('byokProvider').value;
+    const model = $('byokModel') ? $('byokModel').value : 'nvidia/nemotron-3.5-super-vl:free';
     const apiKey = $('byokKey').value.trim();
-    if (!apiKey) return showToast('Enter an API key first.');
-    saveByok({ provider, apiKey });
+    if (!apiKey && !serverAiStatus.configured) return showToast('Enter an API key (or set OPENROUTER_API_KEY in Netlify).');
+    saveByok({ provider, model, apiKey });
     renderAiStatusBadge();
     $('aiModal').classList.add('hidden');
-    showToast(`✓ Saved ${provider.toUpperCase()} browser key!`);
+    showToast(`✓ Saved ${provider.toUpperCase()} (${model})`);
   });
-  $('btnClearByok').addEventListener('click', () => { saveByok(null); $('byokKey').value = ''; renderAiStatusBadge(); showToast('Cleared browser key.'); });
+  $('btnClearByok').addEventListener('click', () => { saveByok(null); $('byokKey').value = ''; if ($('byokModel')) $('byokModel').value = 'nvidia/nemotron-3.5-super-vl:free'; renderAiStatusBadge(); showToast('Reset AI settings.'); });
 
   // Admin
   $('btnOpenAdmin').addEventListener('click', openAdminDashboard);
